@@ -172,6 +172,17 @@ type UserSession struct {
 	// Lazily initialized under videoOffendersMu.
 	videoOffenders   map[string]int
 	videoOffendersMu sync.Mutex
+
+	// offlineSyncMu guards the offline-backlog replay state. On (re)connect,
+	// WhatsApp redelivers messages missed while the socket was down. whatsmeow
+	// brackets those with OfflineSyncPreview (start) and OfflineSyncCompleted
+	// (end). Any Message received inside that window, or whose timestamp is
+	// materially older than the live connection, is historical backlog and must
+	// never be routed to Jo as a live turn (Jo must not reply to a user's
+	// contacts, and must not answer a user's own stale messages on reconnect).
+	offlineSyncMu  sync.Mutex
+	offlineSyncing bool
+	connectedAt    time.Time
 }
 
 func (s *UserSession) cacheBudget() *mediaCacheBudget {
@@ -1010,6 +1021,42 @@ func (m *SessionManager) SaveSession(userID int) error {
 	return m.saveSessionToJoBot(userID)
 }
 
+// backlogConnectSkew tolerates clock skew and messages in flight around the
+// moment the socket connects. A message whose timestamp predates our
+// connection by more than this is reconnect backlog replayed from downtime.
+const backlogConnectSkew = 1 * time.Minute
+
+func (s *UserSession) recordConnectedAt() {
+	s.offlineSyncMu.Lock()
+	s.connectedAt = time.Now()
+	s.offlineSyncMu.Unlock()
+}
+
+func (s *UserSession) setOfflineSyncing(active bool) {
+	s.offlineSyncMu.Lock()
+	s.offlineSyncing = active
+	s.offlineSyncMu.Unlock()
+}
+
+// isBacklogMessage reports whether an inbound message is reconnect backlog that
+// must not be routed to Jo as a live turn: either it arrived inside the
+// offline-sync replay window, or (as a backstop for a missed bracket) it was
+// sent before this session connected. When connectedAt is unset (e.g. a unit
+// test that never fired Connected) the age backstop is inert.
+func (s *UserSession) isBacklogMessage(ts time.Time) bool {
+	s.offlineSyncMu.Lock()
+	syncing := s.offlineSyncing
+	connectedAt := s.connectedAt
+	s.offlineSyncMu.Unlock()
+	if syncing {
+		return true
+	}
+	if connectedAt.IsZero() || ts.IsZero() {
+		return false
+	}
+	return ts.Before(connectedAt.Add(-backlogConnectSkew))
+}
+
 func (s *UserSession) handleEvent(evt interface{}) (success bool) {
 	success = true
 	if signal := whatsappTransportSignal(evt); signal != "" {
@@ -1022,7 +1069,18 @@ func (s *UserSession) handleEvent(evt interface{}) (success bool) {
 	case *events.PairSuccess:
 		s.recordPairSuccess(v)
 	case *events.Connected:
+		s.recordConnectedAt()
 		s.recordPairConnected()
+	case *events.OfflineSyncPreview:
+		// Server is about to replay messages missed during downtime. Mark the
+		// window open so those backlog messages are not routed as live turns.
+		s.setOfflineSyncing(true)
+		log.Printf("[whatsapp/offline] sync preview session=%s messages=%d", piiFingerprint(fmt.Sprint(s.UserID)), v.Messages)
+		return
+	case *events.OfflineSyncCompleted:
+		s.setOfflineSyncing(false)
+		log.Printf("[whatsapp/offline] sync completed session=%s count=%d", piiFingerprint(fmt.Sprint(s.UserID)), v.Count)
+		return
 	case *events.LoggedOut:
 		// WhatsApp invalidated this device remotely. Nothing reconnects a dead
 		// credential, so tear the local session down and require re-pairing.
@@ -1048,6 +1106,17 @@ func (s *UserSession) handleEvent(evt interface{}) (success bool) {
 		return
 	case *events.Message:
 		if !isDirectChatJID(v.Info.Chat) {
+			return
+		}
+		// Never route offline/backlog messages into a reply. On (re)connect the
+		// server replays everything missed while the bridge was down; answering
+		// those would message a user's contacts or re-answer their own stale
+		// messages. Skip them entirely (not forwarded, no receipt, no turn).
+		if s.isBacklogMessage(v.Info.Timestamp) {
+			messagesTotal.WithLabelValues("inbound_backlog_skipped", "message").Inc()
+			log.Printf("[whatsapp/offline] skipped backlog message session=%s msg=%s age=%s",
+				piiFingerprint(fmt.Sprint(s.UserID)), piiFingerprint(v.Info.ID),
+				time.Since(v.Info.Timestamp).Round(time.Second))
 			return
 		}
 		eventStart := time.Now()
