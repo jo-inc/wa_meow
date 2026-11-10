@@ -321,10 +321,12 @@ type MessagePayload struct {
 	Timestamp    int64  `json:"timestamp"`
 	IsFromMe     bool   `json:"is_from_me"`
 	// Media fields
-	MediaType string `json:"media_type,omitempty"` // "image", "location", etc.
+	MediaType string `json:"media_type,omitempty"` // "image", "document", "location", etc.
 	MediaURL  string `json:"media_url,omitempty"`
 	MimeType  string `json:"mime_type,omitempty"`
 	Caption   string `json:"caption,omitempty"`
+	// Filename is the sender-supplied name of a document attachment (e.g. "lease.pdf").
+	Filename string `json:"filename,omitempty"`
 	// Location fields
 	Latitude  float64 `json:"latitude,omitempty"`
 	Longitude float64 `json:"longitude,omitempty"`
@@ -1108,6 +1110,26 @@ func (s *UserSession) handleEvent(evt interface{}) (success bool) {
 				}
 			}(v.Info.ID, img)
 
+			hasContent = true
+		}
+
+		// Handle document messages (PDF, Office files, plain text). The consumer
+		// downloads the bytes through /media/download with the same fields as an
+		// image; mime defaults to application/octet-stream when WhatsApp omits it.
+		if doc := v.Message.DocumentMessage; doc != nil {
+			payload.MediaType = "document"
+			payload.Caption = doc.GetCaption()
+			payload.Filename = doc.GetFileName()
+			payload.MimeType = doc.GetMimetype()
+			if payload.MimeType == "" {
+				payload.MimeType = "application/octet-stream"
+			}
+			payload.MediaURL = doc.GetURL()
+			payload.DirectPath = doc.GetDirectPath()
+			payload.MediaKey = doc.MediaKey
+			payload.FileEncSHA256 = doc.FileEncSHA256
+			payload.FileSHA256 = doc.FileSHA256
+			payload.FileLength = doc.GetFileLength()
 			hasContent = true
 		}
 

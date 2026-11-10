@@ -1663,6 +1663,58 @@ func TestUserSession_handleEvent(t *testing.T) {
 		}
 	})
 
+	t.Run("handles document message", func(t *testing.T) {
+		session := makeTestSession()
+
+		evt := &events.Message{
+			Info: makeInfo("msg-003b"),
+			Message: &waE2E.Message{
+				DocumentMessage: &waE2E.DocumentMessage{
+					Caption:    ptr("Lease amendment — what changes?"),
+					FileName:   ptr("Harbor Point - First Amendment.pdf"),
+					Mimetype:   ptr("application/pdf"),
+					URL:        ptr("https://example.com/doc.enc"),
+					DirectPath: ptr("/v/media/456"),
+					FileLength: ptrU(54321),
+					MediaKey:   []byte{1, 2, 3},
+				},
+			},
+		}
+
+		session.handleEvent(evt)
+
+		msg := <-session.EventChan
+		payload := msg.Payload.(MessagePayload)
+		if payload.MediaType != "document" {
+			t.Errorf("expected media_type 'document', got %q", payload.MediaType)
+		}
+		if payload.Filename != "Harbor Point - First Amendment.pdf" {
+			t.Errorf("unexpected filename %q", payload.Filename)
+		}
+		if payload.MimeType != "application/pdf" {
+			t.Errorf("expected mime_type 'application/pdf', got %q", payload.MimeType)
+		}
+		if payload.Caption != "Lease amendment — what changes?" {
+			t.Errorf("unexpected caption %q", payload.Caption)
+		}
+		if payload.DirectPath != "/v/media/456" || payload.FileLength != 54321 || len(payload.MediaKey) != 3 {
+			t.Errorf("download fields not carried: %+v", payload)
+		}
+	})
+
+	t.Run("document without mimetype defaults to octet-stream", func(t *testing.T) {
+		session := makeTestSession()
+		evt := &events.Message{
+			Info:    makeInfo("msg-003c"),
+			Message: &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{FileName: ptr("notes.bin")}},
+		}
+		session.handleEvent(evt)
+		payload := (<-session.EventChan).Payload.(MessagePayload)
+		if payload.MimeType != "application/octet-stream" {
+			t.Errorf("expected octet-stream default, got %q", payload.MimeType)
+		}
+	})
+
 	t.Run("handles location message", func(t *testing.T) {
 		session := makeTestSession()
 
