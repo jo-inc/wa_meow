@@ -449,6 +449,22 @@ func requireInternal(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// requireInternalHandler wraps a handler so the shared internal token is
+// enforced before the handler body runs. It is applied centrally in
+// registerHandlers so that every route defaults to requiring the internal
+// token: a route added later without an explicit, different auth kind is
+// token-protected automatically. requireInternal fails closed (503) when the
+// token is unset and returns 401 on a missing/wrong token, so the wrapped
+// handler (and its side effects) never runs unless the caller is authorized.
+func requireInternalHandler(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireInternal(w, r) {
+			return
+		}
+		next(w, r)
+	}
+}
+
 func senderAltJID(jid types.JID) string {
 	if jid.IsEmpty() {
 		return ""

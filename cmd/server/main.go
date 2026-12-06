@@ -2513,29 +2513,81 @@ func parseDirectChatJID(raw string) (types.JID, error) {
 	return jid, nil
 }
 
+// routeAuthKind describes how a registered HTTP route is authenticated.
+type routeAuthKind int
+
+const (
+	// routeInternalToken requires the shared X-WhatsApp-Internal-Token header,
+	// enforced centrally by requireInternalHandler. This is the default for
+	// every route so that one added later is protected unless it explicitly
+	// opts into a different kind below.
+	routeInternalToken routeAuthKind = iota
+	// routeAdminToken is guarded inside the handler by requireAdmin (the admin
+	// bearer token). These routes keep their own, stronger, separate credential
+	// and are deliberately not also wrapped with the internal-token check.
+	routeAdminToken
+	// routeUnauthenticated is reachable without any credential. Only the two
+	// infrastructure endpoints Fly must reach without a custom header use this:
+	// /health (http_checks) and /metrics (Prometheus scraper). /metrics exposes
+	// only aggregate, non-identifying labels.
+	routeUnauthenticated
+)
+
+type registeredRoute struct {
+	pattern string
+	metric  string
+	handler http.HandlerFunc
+	auth    routeAuthKind
+}
+
+// serverRoutes is the single source of truth for HTTP routing. Every route
+// defaults to requiring the internal token; only the explicit allowlist here
+// (admin routes with their own stronger check, and the two unauthenticated
+// infrastructure endpoints) uses a different auth kind. registerHandlers and
+// the route-coverage test both read this table, so a future route added
+// without choosing routeAdminToken/routeUnauthenticated is token-protected by
+// default and the test proves it.
+func serverRoutes() []registeredRoute {
+	return []registeredRoute{
+		// Unauthenticated infrastructure endpoints (Fly cannot send a header).
+		{pattern: "/health", metric: "health", handler: healthHandler, auth: routeUnauthenticated},
+		{pattern: "/metrics", metric: "metrics", handler: metricsHandler().ServeHTTP, auth: routeUnauthenticated},
+
+		// Admin endpoints — guarded by requireAdmin inside the handler.
+		{pattern: "/admin/linq-numbers", metric: "admin_linq_numbers", handler: linqNumberAdminHandler, auth: routeAdminToken},
+		{pattern: "/admin/linq-numbers/", metric: "admin_linq_numbers", handler: linqNumberAdminHandler, auth: routeAdminToken},
+		{pattern: "/admin/sessions/count", metric: "admin_sessions_count", handler: sessionCountHandler, auth: routeAdminToken},
+
+		// Internal endpoints — require the shared internal token (default).
+		{pattern: "/internal/linq-numbers/", metric: "internal_linq_numbers", handler: linqNumberInternalHandler, auth: routeInternalToken},
+		{pattern: "/sessions/pairing-attempt", metric: "sessions_pairing_attempt", handler: createPairingAttemptHandler, auth: routeInternalToken},
+		{pattern: "/sessions/pairing-receipt", metric: "sessions_pairing_receipt", handler: pairingReceiptHandler, auth: routeInternalToken},
+		{pattern: "/sessions", metric: "sessions", handler: createSessionHandler, auth: routeInternalToken},
+		{pattern: "/sessions/qr", metric: "sessions_qr", handler: getQRHandler, auth: routeInternalToken},
+		{pattern: "/sessions/status", metric: "sessions_status", handler: getStatusHandler, auth: routeInternalToken},
+		{pattern: "/sessions/delete", metric: "sessions_delete", handler: deleteSessionHandler, auth: routeInternalToken},
+		{pattern: "/sessions/save", metric: "sessions_save", handler: saveSessionHandler, auth: routeInternalToken},
+		{pattern: "/messages/send", metric: "messages_send", handler: sendMessageHandler, auth: routeInternalToken},
+		{pattern: "/messages/typing", metric: "messages_typing", handler: setTypingHandler, auth: routeInternalToken},
+		{pattern: "/messages/react", metric: "messages_react", handler: sendReactionHandler, auth: routeInternalToken},
+		{pattern: "/messages/image", metric: "messages_image", handler: sendImageHandler, auth: routeInternalToken},
+		{pattern: "/messages/audio", metric: "messages_audio", handler: sendAudioHandler, auth: routeInternalToken},
+		{pattern: "/messages/document", metric: "messages_document", handler: sendDocumentHandler, auth: routeInternalToken},
+		{pattern: "/messages/location", metric: "messages_location", handler: sendLocationHandler, auth: routeInternalToken},
+		{pattern: "/media/download", metric: "media_download", handler: downloadMediaHandler, auth: routeInternalToken},
+		{pattern: "/events", metric: "events", handler: eventsHandler, auth: routeInternalToken},
+	}
+}
+
 func registerHandlers(mux *http.ServeMux) {
-	mux.HandleFunc("/health", instrumentHandler("health", healthHandler))
-	mux.HandleFunc("/internal/linq-numbers/", instrumentHandler("internal_linq_numbers", linqNumberInternalHandler))
-	mux.HandleFunc("/admin/linq-numbers", instrumentHandler("admin_linq_numbers", linqNumberAdminHandler))
-	mux.HandleFunc("/admin/sessions/count", instrumentHandler("admin_sessions_count", sessionCountHandler))
-	mux.HandleFunc("/admin/linq-numbers/", instrumentHandler("admin_linq_numbers", linqNumberAdminHandler))
-	mux.Handle("/metrics", metricsHandler())
-	mux.HandleFunc("/sessions/pairing-attempt", instrumentHandler("sessions_pairing_attempt", createPairingAttemptHandler))
-	mux.HandleFunc("/sessions/pairing-receipt", instrumentHandler("sessions_pairing_receipt", pairingReceiptHandler))
-	mux.HandleFunc("/sessions", instrumentHandler("sessions", createSessionHandler))
-	mux.HandleFunc("/sessions/qr", instrumentHandler("sessions_qr", getQRHandler))
-	mux.HandleFunc("/sessions/status", instrumentHandler("sessions_status", getStatusHandler))
-	mux.HandleFunc("/sessions/delete", instrumentHandler("sessions_delete", deleteSessionHandler))
-	mux.HandleFunc("/sessions/save", instrumentHandler("sessions_save", saveSessionHandler))
-	mux.HandleFunc("/messages/send", instrumentHandler("messages_send", sendMessageHandler))
-	mux.HandleFunc("/messages/typing", instrumentHandler("messages_typing", setTypingHandler))
-	mux.HandleFunc("/messages/react", instrumentHandler("messages_react", sendReactionHandler))
-	mux.HandleFunc("/messages/image", instrumentHandler("messages_image", sendImageHandler))
-	mux.HandleFunc("/messages/audio", instrumentHandler("messages_audio", sendAudioHandler))
-	mux.HandleFunc("/messages/document", instrumentHandler("messages_document", sendDocumentHandler))
-	mux.HandleFunc("/messages/location", instrumentHandler("messages_location", sendLocationHandler))
-	mux.HandleFunc("/media/download", instrumentHandler("media_download", downloadMediaHandler))
-	mux.HandleFunc("/events", instrumentHandler("events", eventsHandler))
+	for _, route := range serverRoutes() {
+		handler := route.handler
+		if route.auth == routeInternalToken {
+			// Default: enforce the internal token before the handler runs.
+			handler = requireInternalHandler(handler)
+		}
+		mux.HandleFunc(route.pattern, instrumentHandler(route.metric, handler))
+	}
 }
 
 func serverListenAddress(port, configuredAddress string) string {
