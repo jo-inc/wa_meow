@@ -1,15 +1,51 @@
 name: Fly Deploy
+
+# Push to master -> test, then deploy the jo-whatsapp Fly app. The deploy job
+# only runs when the tests pass on the exact commit being shipped. jojo's deploy
+# queue looks for this run (by its name) after it merges a branch, and reports
+# its result.
 on:
   push:
     branches:
       - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time; a newer push waits for the running deploy instead of
+# cancelling it halfway through a machine update.
+concurrency:
+  group: deploy-master
+  cancel-in-progress: false
+
 jobs:
+  test:
+    name: Build, vet & test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: CGO_ENABLED=1 go build ./...
+      - run: CGO_ENABLED=1 go vet ./...
+      - run: CGO_ENABLED=1 go test ./...
+
   deploy:
     name: Deploy app
+    needs: [test]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: superfly/flyctl-actions/setup-flyctl@master
+      # flyctl waits for the machine's /health check (fly.toml http_checks) to
+      # pass before it reports success, so a deploy that does not come back
+      # healthy fails this step. The service has no public HTTPS endpoint to
+      # probe from here.
       - name: Deploy to Fly
         run: flyctl deploy --wait-timeout 300
         env:
