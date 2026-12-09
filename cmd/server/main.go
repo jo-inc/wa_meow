@@ -375,15 +375,6 @@ var sentrySignalState = struct {
 	lastSent map[string]time.Time
 }{lastSent: make(map[string]time.Time)}
 
-var socketReadErrorBurstState = struct {
-	sync.Mutex
-	occurred     map[string][]time.Time
-	lastReported map[string]time.Time
-}{
-	occurred:     make(map[string][]time.Time),
-	lastReported: make(map[string]time.Time),
-}
-
 func captureSanitizedSentrySignal(signal string, session *UserSession) {
 	captureSanitizedSentrySignalWithHub(sentry.CurrentHub(), signal, session)
 }
@@ -406,43 +397,6 @@ func captureSanitizedSentrySignalWithHub(hub *sentry.Hub, signal string, session
 		}
 		hub.CaptureMessage("WhatsApp bridge reliability signal")
 	})
-}
-
-func isSocketReadErrorBurst(reason string, now time.Time) bool {
-	socketReadErrorBurstState.Lock()
-	defer socketReadErrorBurstState.Unlock()
-
-	cutoff := now.Add(-5 * time.Minute)
-	kept := socketReadErrorBurstState.occurred[reason][:0]
-	for _, occurred := range socketReadErrorBurstState.occurred[reason] {
-		if occurred.After(cutoff) {
-			kept = append(kept, occurred)
-		}
-	}
-	socketReadErrorBurstState.occurred[reason] = append(kept, now)
-	if len(socketReadErrorBurstState.occurred[reason]) < 3 || now.Sub(socketReadErrorBurstState.lastReported[reason]) < sentrySignalCooldown {
-		return false
-	}
-	socketReadErrorBurstState.lastReported[reason] = now
-	return true
-}
-
-func reportClientErrorToSentry(reason string, session *UserSession) {
-	switch reason {
-	case "app_state_lthash", "reconnect_failed":
-		captureSanitizedSentrySignal(reason, session)
-	case "socket_eof", "socket_connection_reset":
-		if isSocketReadErrorBurst(reason, time.Now()) {
-			captureSanitizedSentrySignal(reason+"_burst", session)
-		}
-	}
-}
-
-func reportTransportSignalToSentry(signal string, session *UserSession) {
-	switch signal {
-	case "logged_out", "stream_replaced", "connect_failure":
-		captureSanitizedSentrySignal(signal, session)
-	}
 }
 
 type clientTelemetry struct {
@@ -490,7 +444,6 @@ func (l *telemetryLogger) Errorf(msg string, args ...interface{}) {
 	if reason := classifyWhatsAppClientError(formatted); reason != "" {
 		clientErrorsTotal.WithLabelValues(reason).Inc()
 		l.telemetry.track(reason)
-		reportClientErrorToSentry(reason, l.telemetry.session)
 	}
 	l.delegate.Errorf("%s", formatted)
 }
@@ -1100,7 +1053,6 @@ func (s *UserSession) handleEvent(evt interface{}) (success bool) {
 	if signal := whatsappTransportSignal(evt); signal != "" {
 		transportSignalsTotal.WithLabelValues(signal).Inc()
 		log.Printf("[whatsapp/transport] signal=%s session=%s", signal, piiFingerprint(fmt.Sprint(s.UserID)))
-		reportTransportSignalToSentry(signal, s)
 	}
 
 	switch v := evt.(type) {

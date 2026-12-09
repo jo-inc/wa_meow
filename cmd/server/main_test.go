@@ -20,6 +20,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	waLog "go.mau.fi/whatsmeow/util/log"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
@@ -316,27 +317,35 @@ func TestClassifyWhatsAppClientError(t *testing.T) {
 	}
 }
 
-func TestSocketReadErrorBurst(t *testing.T) {
-	socketReadErrorBurstState.Lock()
-	socketReadErrorBurstState.occurred = make(map[string][]time.Time)
-	socketReadErrorBurstState.lastReported = make(map[string]time.Time)
-	socketReadErrorBurstState.Unlock()
+func TestWhatsAppReliabilitySignalsDoNotReachSentry(t *testing.T) {
+	// Reliability signals (socket drops, logouts, reconnect retries) are
+	// counted in Prometheus only. They must no longer be duplicated to Sentry,
+	// where every signal type collapsed into one indistinguishable ticket.
+	transport := &sentry.MockTransport{}
+	client, err := sentry.NewClient(sentry.ClientOptions{
+		Dsn:       "http://key@example.invalid/1",
+		Transport: transport,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := sentry.CurrentHub()
+	hub.BindClient(client)
+	t.Cleanup(func() { hub.BindClient(nil) })
 
-	now := time.Now()
-	if isSocketReadErrorBurst("socket_eof", now) || isSocketReadErrorBurst("socket_eof", now.Add(time.Second)) {
-		t.Fatal("expected fewer than three EOFs not to be a burst")
+	session := &UserSession{UserID: 123456}
+	logger := newTelemetryLogger(waLog.Noop, &clientTelemetry{session: session})
+
+	// Client errors that previously captured to Sentry.
+	logger.Errorf("Failed to sync app state: mismatching LTHash")
+	logger.Errorf("Error reconnecting after autoreconnect sleep: network unavailable")
+	// Socket read error bursts.
+	for i := 0; i < 5; i++ {
+		logger.Errorf("Error reading from websocket: failed to read frame header: EOF")
 	}
-	if !isSocketReadErrorBurst("socket_eof", now.Add(2*time.Second)) {
-		t.Fatal("expected three EOFs within five minutes to be a burst")
-	}
-	if isSocketReadErrorBurst("socket_eof", now.Add(3*time.Second)) {
-		t.Fatal("expected burst reporting cooldown")
-	}
-	if isSocketReadErrorBurst("socket_connection_reset", now) || isSocketReadErrorBurst("socket_connection_reset", now.Add(time.Second)) {
-		t.Fatal("expected fewer than three connection resets not to be a burst")
-	}
-	if !isSocketReadErrorBurst("socket_connection_reset", now.Add(2*time.Second)) {
-		t.Fatal("expected three connection resets within five minutes to be a burst")
+
+	if events := transport.Events(); len(events) != 0 {
+		t.Fatalf("expected no Sentry events from reliability signals, got %d", len(events))
 	}
 }
 
