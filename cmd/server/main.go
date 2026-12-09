@@ -343,6 +343,14 @@ type MessagePayload struct {
 	FileSHA256    []byte `json:"file_sha256,omitempty"`
 	FileLength    uint64 `json:"file_length,omitempty"`
 	IsPTT         bool   `json:"is_ptt,omitempty"` // Push-to-talk (voice note) - critical for download
+	// Quoted-reply fields (JO-3615). Set only when this message replies to
+	// (quotes) an earlier message. QuotedID is the quoted message's stanza id;
+	// QuotedText is its text when WhatsApp supplied it (it may be empty);
+	// QuotedAuthor is "bot" when the quoted message was Jo's own account or
+	// "user" when it was the sender's own earlier message.
+	QuotedID     string `json:"quoted_id,omitempty"`
+	QuotedText   string `json:"quoted_text,omitempty"`
+	QuotedAuthor string `json:"quoted_author,omitempty"`
 }
 
 func piiFingerprint(value string) string {
@@ -1002,6 +1010,81 @@ func (m *SessionManager) RemoveSession(userID int) {
 	sessionLifecycleTotal.WithLabelValues("deleted").Inc()
 }
 
+// messageContextInfo returns the ContextInfo attached to whichever content a
+// message carries, or nil. A quoted reply records the quoted message there
+// regardless of whether the reply itself is text or media.
+func messageContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
+	if msg == nil {
+		return nil
+	}
+	if m := msg.GetExtendedTextMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetImageMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetVideoMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetDocumentMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetAudioMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	return nil
+}
+
+// quotedMessageText pulls the readable text out of a quoted message, preferring
+// its body and falling back to a caption. WhatsApp does not always embed the
+// quoted content, so this may be "".
+func quotedMessageText(q *waE2E.Message) string {
+	if q == nil {
+		return ""
+	}
+	if t := q.GetConversation(); t != "" {
+		return t
+	}
+	if etm := q.GetExtendedTextMessage(); etm != nil && etm.GetText() != "" {
+		return etm.GetText()
+	}
+	if img := q.GetImageMessage(); img != nil && img.GetCaption() != "" {
+		return img.GetCaption()
+	}
+	if vid := q.GetVideoMessage(); vid != nil && vid.GetCaption() != "" {
+		return vid.GetCaption()
+	}
+	if doc := q.GetDocumentMessage(); doc != nil && doc.GetCaption() != "" {
+		return doc.GetCaption()
+	}
+	return ""
+}
+
+// applyQuotedReply fills the quoted-reply fields on payload when msg replies to
+// (quotes) an earlier message. ownID is this account's JID, used to decide
+// whether the quoted message was Jo's own ("bot") or the sender's ("user").
+func applyQuotedReply(payload *MessagePayload, msg *waE2E.Message, ownID *types.JID) {
+	ci := messageContextInfo(msg)
+	if ci == nil {
+		return
+	}
+	stanzaID := ci.GetStanzaID()
+	if stanzaID == "" {
+		return
+	}
+	payload.QuotedID = stanzaID
+	payload.QuotedText = quotedMessageText(ci.GetQuotedMessage())
+	author := "user"
+	if participant := ci.GetParticipant(); participant != "" && ownID != nil {
+		if jid, err := types.ParseJID(participant); err == nil {
+			if jid.ToNonAD().User == ownID.ToNonAD().User {
+				author = "bot"
+			}
+		}
+	}
+	payload.QuotedAuthor = author
+}
+
 func (m *SessionManager) SaveSession(userID int) error {
 	m.mu.RLock()
 	_, ok := m.sessions[userID]
@@ -1341,6 +1424,18 @@ func (s *UserSession) handleEvent(evt interface{}) (success bool) {
 		if v.Message.VideoMessage != nil {
 			go s.declineUnsupportedVideo(v.Info.Chat, v.Info.Sender)
 		}
+
+		// When this message quotes an earlier one, carry the quoted message's id,
+		// text (when WhatsApp supplied it) and author to jo_bot so the stored user
+		// turn can mark the quote and point at its parent (JO-3615). The own JID is
+		// looked up defensively: some inbound paths run without a live client store.
+		var ownJID *types.JID
+		if s.Client != nil {
+			if store := s.Client.GetStore(); store != nil {
+				ownJID = store.GetID()
+			}
+		}
+		applyQuotedReply(&payload, v.Message, ownJID)
 
 		if hasContent {
 			// Record inbound message metric
