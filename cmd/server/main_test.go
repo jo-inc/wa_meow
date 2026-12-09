@@ -2150,3 +2150,116 @@ func TestOutboundHandlersRejectNonDirectChats(t *testing.T) {
 		})
 	}
 }
+
+// TestUserSession_handleEvent_quotedReply verifies that an inbound reply which
+// quotes an earlier message carries the quoted message's id, text and author to
+// jo_bot, while a plain message carries none of it (JO-3615).
+func TestUserSession_handleEvent_quotedReply(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+
+	makeSession := func() *UserSession {
+		return &UserSession{
+			UserID:     1,
+			Client:     NewLoggedInMockClient(), // own JID user "1234567890"
+			EventChan:  make(chan MessageEvent, 10),
+			MediaCache: make(map[string]*mediaCacheEntry),
+		}
+	}
+
+	reply := func(text, stanzaID, participant, quotedBody string) *events.Message {
+		ci := &waE2E.ContextInfo{
+			StanzaID:      ptr(stanzaID),
+			Participant:   ptr(participant),
+			QuotedMessage: &waE2E.Message{Conversation: ptr(quotedBody)},
+		}
+		return &events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{
+					Chat:     types.JID{User: "chat1", Server: types.DefaultUserServer},
+					Sender:   types.JID{User: "sender1", Server: types.DefaultUserServer},
+					IsFromMe: false,
+				},
+				ID:        "reply-1",
+				Timestamp: time.Unix(1234567890, 0),
+			},
+			Message: &waE2E.Message{
+				ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text:        ptr(text),
+					ContextInfo: ci,
+				},
+			},
+		}
+	}
+
+	t.Run("reply to Jo's own message is marked bot with quoted text", func(t *testing.T) {
+		session := makeSession()
+		session.handleEvent(reply("retry this please", "orig-abc", "1234567890@s.whatsapp.net", "Here is yesterday's price list."))
+		msg := <-session.EventChan
+		payload := msg.Payload.(MessagePayload)
+		if payload.QuotedID != "orig-abc" {
+			t.Errorf("expected quoted_id 'orig-abc', got %q", payload.QuotedID)
+		}
+		if payload.QuotedText != "Here is yesterday's price list." {
+			t.Errorf("expected quoted text, got %q", payload.QuotedText)
+		}
+		if payload.QuotedAuthor != "bot" {
+			t.Errorf("expected quoted_author 'bot', got %q", payload.QuotedAuthor)
+		}
+		if payload.Text != "retry this please" {
+			t.Errorf("expected own text preserved, got %q", payload.Text)
+		}
+	})
+
+	t.Run("reply to the sender's own message is marked user", func(t *testing.T) {
+		session := makeSession()
+		session.handleEvent(reply("this one", "orig-xyz", "sender1@s.whatsapp.net", "my earlier note"))
+		msg := <-session.EventChan
+		payload := msg.Payload.(MessagePayload)
+		if payload.QuotedID != "orig-xyz" {
+			t.Errorf("expected quoted_id 'orig-xyz', got %q", payload.QuotedID)
+		}
+		if payload.QuotedAuthor != "user" {
+			t.Errorf("expected quoted_author 'user', got %q", payload.QuotedAuthor)
+		}
+		if payload.QuotedText != "my earlier note" {
+			t.Errorf("expected quoted text, got %q", payload.QuotedText)
+		}
+	})
+
+	t.Run("reply with no embedded quoted text still carries id and author", func(t *testing.T) {
+		session := makeSession()
+		ev := reply("see above", "orig-noqt", "1234567890@s.whatsapp.net", "")
+		session.handleEvent(ev)
+		msg := <-session.EventChan
+		payload := msg.Payload.(MessagePayload)
+		if payload.QuotedID != "orig-noqt" {
+			t.Errorf("expected quoted_id 'orig-noqt', got %q", payload.QuotedID)
+		}
+		if payload.QuotedText != "" {
+			t.Errorf("expected empty quoted text, got %q", payload.QuotedText)
+		}
+		if payload.QuotedAuthor != "bot" {
+			t.Errorf("expected quoted_author 'bot', got %q", payload.QuotedAuthor)
+		}
+	})
+
+	t.Run("plain message carries no quoted fields", func(t *testing.T) {
+		session := makeSession()
+		session.handleEvent(&events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{
+					Chat:   types.JID{User: "chat1", Server: types.DefaultUserServer},
+					Sender: types.JID{User: "sender1", Server: types.DefaultUserServer},
+				},
+				ID:        "plain-1",
+				Timestamp: time.Unix(1234567890, 0),
+			},
+			Message: &waE2E.Message{Conversation: ptr("hello")},
+		})
+		msg := <-session.EventChan
+		payload := msg.Payload.(MessagePayload)
+		if payload.QuotedID != "" || payload.QuotedText != "" || payload.QuotedAuthor != "" {
+			t.Errorf("expected no quoted fields, got id=%q text=%q author=%q", payload.QuotedID, payload.QuotedText, payload.QuotedAuthor)
+		}
+	})
+}
