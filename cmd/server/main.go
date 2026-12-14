@@ -480,6 +480,13 @@ func NewSessionManager(dataDir, joBotURL, encryptKeyB64 string) *SessionManager 
 	}
 
 	var encryptKey []byte
+	if isPublishedDevelopmentSessionKey(encryptKeyB64) {
+		// This key is published in the repository, so a backup encrypted
+		// with it is readable by anyone who obtains the ciphertext. Fail
+		// closed: run without persistence rather than with fake privacy.
+		log.Printf("Warning: WHATSAPP_SESSION_KEY is the published development key, session persistence disabled")
+		encryptKeyB64 = ""
+	}
 	if encryptKeyB64 != "" {
 		var err error
 		encryptKey, err = base64.StdEncoding.DecodeString(encryptKeyB64)
@@ -505,6 +512,18 @@ func NewSessionManager(dataDir, joBotURL, encryptKeyB64 string) *SessionManager 
 	manager.loadSession = manager.GetOrCreateSession
 	manager.loadNumberRegistry()
 	return manager
+}
+
+// publishedDevelopmentSessionKey is the fixed key older builds injected when
+// WHATSAPP_SESSION_KEY was unset. It is published in this repository, so it
+// must never encrypt a session backup; it is kept only so startup can refuse it.
+const publishedDevelopmentSessionKey = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
+
+func isPublishedDevelopmentSessionKey(keyB64 string) bool {
+	return subtle.ConstantTimeCompare(
+		[]byte(strings.TrimSpace(keyB64)),
+		[]byte(publishedDevelopmentSessionKey),
+	) == 1
 }
 
 func (m *SessionManager) encrypt(data []byte) (string, error) {
@@ -2686,8 +2705,10 @@ func main() {
 	if joBotURL != "" {
 		log.Printf("🔗 Jo Bot URL: %s", joBotURL)
 	}
-	if encryptKey != "" {
+	if manager.encryptKey != nil {
 		log.Printf("🔐 Session persistence enabled")
+	} else {
+		log.Printf("⚠️  Session persistence disabled: set a private WHATSAPP_SESSION_KEY (openssl rand -base64 32) to enable encrypted backup")
 	}
 
 	if err := http.ListenAndServe(listenAddress, mux); err != nil {

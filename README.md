@@ -207,21 +207,31 @@ data: {"type":"message","payload":{"id":"ABC123","chat_jid":"1234567890@s.whatsa
 |---------------------|---------|-------------|
 | `DATA_DIR` | `/data/whatsapp` | SQLite database storage |
 | `PORT` | `8090` | HTTP server port |
-| `WHATSAPP_SESSION_KEY` | - | Base64 AES-256 key for encrypted session backup |
+| `WHATSAPP_SESSION_KEY` | - | Base64 AES-256 key for encrypted session backup. Must be private; the server refuses the published development key and runs without backup when unset |
+| `WHATSAPP_EPHEMERAL_SESSION_KEY` | - | Development only: set to `1` to generate a throwaway session key for one run |
 | `JO_BOT_URL` | - | Callback URL for session persistence |
 | `JO_WHATSAPP_INTERNAL_TOKEN` | - | Auth token for session API calls |
 | `SENTRY_DSN` | - | Sentry DSN for error tracking (optional) |
 
 ### Session Encryption (Optional)
 
-To persist sessions across container restarts or sync between instances:
+Encrypted session backup is off unless a **private** key is configured. The server
+never substitutes a built-in key: without one it starts normally and skips encrypted
+backup, so a backup can never be protected by a key that is published here.
 
 ```bash
-# Generate a key
+# Generate a private key
 openssl rand -base64 32
 
 # Set it as an environment variable
 export WHATSAPP_SESSION_KEY="your-generated-key"
+```
+
+For local development you can opt in to a throwaway key instead, which lasts only
+for that run (backups made with it cannot be restored after a restart):
+
+```bash
+export WHATSAPP_EPHEMERAL_SESSION_KEY=1
 ```
 
 ## Deployment
@@ -312,7 +322,7 @@ go install github.com/air-verse/air@latest
 ## Security Notes
 
 - This connects to your personal WhatsApp account
-- Your session data is stored locally (or encrypted if `WHATSAPP_SESSION_KEY` is set)
+- Your session data is stored locally (backups are encrypted only when a private `WHATSAPP_SESSION_KEY` is set)
 - Never expose this bridge to the public internet without authentication
 - Consider running behind a reverse proxy with auth
 

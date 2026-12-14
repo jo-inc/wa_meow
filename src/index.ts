@@ -9,6 +9,7 @@ import { WhatsAppClient } from "./client.js";
 import { createWaMeowOnboardingAdapter, type ChannelOnboardingAdapter } from "./onboarding.js";
 import { monitorWaMeowProvider } from "./monitor.js";
 import { redactForLog } from "./redaction.js";
+import { resolveServerSessionKey } from "./session-key.js";
 import { spawn, ChildProcess } from "child_process";
 import { existsSync } from "fs";
 import { join, dirname } from "path";
@@ -282,14 +283,27 @@ function startServer(port: number): Promise<void> {
     log.info(`Starting Go server from ${binaryPath}`);
     
     const dataDir = join(pluginDir, "data");
-    
+
+    // Never substitute the published development key: a backup encrypted with
+    // it is readable by anyone holding the ciphertext. Without a private key
+    // the server starts with encrypted backup switched off instead.
+    const sessionKey = resolveServerSessionKey(process.env);
+    if (sessionKey.warning) {
+      log.warn(sessionKey.warning);
+    }
+    const serverEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PORT: String(port),
+      DATA_DIR: dataDir,
+    };
+    if (sessionKey.key) {
+      serverEnv.WHATSAPP_SESSION_KEY = sessionKey.key;
+    } else {
+      delete serverEnv.WHATSAPP_SESSION_KEY;
+    }
+
     serverProcess = spawn(binaryPath, [], {
-      env: {
-        ...process.env,
-        PORT: String(port),
-        DATA_DIR: dataDir,
-        WHATSAPP_SESSION_KEY: process.env.WHATSAPP_SESSION_KEY || "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
-      },
+      env: serverEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     
