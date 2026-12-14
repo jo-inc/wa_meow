@@ -10,9 +10,15 @@ export JO_BOT_URL="${JO_BOT_URL:-http://localhost:10000}"
 SERVER_BIN="${SERVER_BIN:-./tmp/server}"
 BUILD_SERVER="${BUILD_SERVER:-1}"
 
-# Fixed dev key for local development (32 bytes base64-encoded)
+# Encrypted session backup needs a private key; never a shared/published one.
 # In production: fly secrets set WHATSAPP_SESSION_KEY="$(openssl rand -base64 32)"
-export WHATSAPP_SESSION_KEY="${WHATSAPP_SESSION_KEY:-MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=}"
+# Locally, opt in explicitly with WHATSAPP_EPHEMERAL_SESSION_KEY=1 to get a
+# throwaway key for this run; otherwise encrypted backup simply stays off.
+if [ -z "${WHATSAPP_SESSION_KEY:-}" ] && [ -n "${WHATSAPP_EPHEMERAL_SESSION_KEY:-}" ]; then
+  WHATSAPP_SESSION_KEY="$(openssl rand -base64 32)"
+  export WHATSAPP_SESSION_KEY
+  echo "Using a throwaway session key for this run (backups will not survive a restart)."
+fi
 
 mkdir -p "$DATA_DIR"
 mkdir -p "./tmp"
